@@ -1,0 +1,116 @@
+name: GPU Simulator
+
+# Optional, non-required check. The hosted runners have no GPU, so ci.yml runs
+# the CPU and Python tests only. This builds the CUDA backend and runs a subset
+# of opg_tests_gpu (the `ctest -L gpu` suite) on a simulated NVIDIA H100
+# (https://github.com/pantheongpu/pantheonsim): the device smoke test, every
+# model against the OscProb reference data and the CPU backend, the analytic
+# bin averages, the binned Earth, and a set of gradient and production-height
+# cases. A simulator cannot reproduce hardware-specific behavior or timing, so
+# this complements the runs on real GPUs and does not replace them.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "include/**"
+      - "src/**"
+      - "tests/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gpu-tests:
+    name: opg_tests_gpu subset (CUDA 13.0 and simulated H100)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Set up the simulated GPU and CUDA toolkit
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: "13.0"
+
+      - name: Fetch the reference data
+        run: scripts/fetch_test_data.sh testdata-v4
+
+      # 90-virtual embeds PTX only, which the simulator runs, and the simulator
+      # needs a shared CUDA runtime.
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPG_ENABLE_CUDA=ON \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc \
+            -DCMAKE_CUDA_ARCHITECTURES=90-virtual \
+            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
+
+      - name: Build
+        run: cmake --build build -j3 --target opg_tests_gpu
+
+      # The full suite takes hours in the simulator, so the cases are picked
+      # with doctest filters (about 15 minutes). There is one simulated device,
+      # so the multi-device lists point at device 0 and the Multi-GPU cases are
+      # left out. Commas in case names are matched with "?".
+      - name: Test
+        env:
+          OPG_TEST_MULTI_DEVICES: "0"
+        run: |
+          cases='CUDA device is usable*'
+          cases+=',GPU analytic averages*,GPU batched analytic averages*,GPU weighted batched analytic gradients'
+          cases+=',GPU EarthModelBinned*,GPU binned Earth: per-event azimuths*,GPU binned Earth region gradients*'
+          cases+=',GPU: probabilities unchanged with gradients on,GPU Fast gradients match*'
+          cases+=',GPU grid / event-list / weighted gradients are consistent,GPU gradients agree with the CPU backend*'
+          cases+=',GPU * matches OscProb and the CPU backend,GPU SiderealLIV per-event*,GPU Fast<float>*'
+          cases+=',GPU G3/G4 gradients match long-double finite differences<opg::NSI<double>>'
+          cases+=',GPU G3/G4 gradients match long-double finite differences<opg::NUNM<double>>'
+          cases+=',GPU G3/G4 gradients agree with the CPU backend; multi-GPU identical<opg::NSI<double>>'
+          cases+=',GPU Earth Z/A gradients<opg::Fast<double>>,GPU Earth Z/A gradients<opg::NSI<double>>'
+          cases+=',GPU production heights: exact vs brute force? gradients<opg::Fast<double>>'
+          cases+=',GPU production heights: GPU vs CPU<opg::Fast<double>>'
+          build/tests/opg_tests_gpu "-tc=$cases" -tce='Multi-GPU*' -ltc
+          set +e
+          vgpu run --gpu nvidia/h100 --counters build/tests/opg_tests_gpu "-tc=$cases" -tce='Multi-GPU*' \
+            > test.out 2> test.err
+          rc=$?
+          set -e
+          grep -E '^\[doctest\] (test cases|assertions|Status)' test.out || true
+          if [ $rc -ne 0 ]; then
+            grep -E -A3 'ERROR|FATAL' test.out | head -n 80 || true
+            tail -n 30 test.err
+            echo "::error::opg_tests_gpu exited with $rc"; exit 1
+          fi
+          # A wrong-architecture run can print a VirtualGPU error and still exit 0,
+          # and a test that finds too few devices returns early with a message.
+          grep -q 'virtual GPU platform initialized: 1 x nvidia/h100' test.err
+          if grep -qE 'VirtualGPU error|no CUDA-capable|skipping' test.out test.err; then
+            echo "::error::device problem or a skipped test"; exit 1
+          fi
+          # The simulator logs one counters line per kernel launch.
+          echo "kernel launches: $(grep -c "\[vgpu\]\[counters\]" test.err)"
+          miss=
+          for k in square_kernel grid_kernel points_kernel path_kernel grid_grad_kernel points_grad_kernel \
+                   analytic_value_kernel analytic_grad_kernel ph_grid_kernel; do
+            n=$(grep -cE "\[vgpu\]\[counters\] .*[0-9]${k}[EI]" test.err || true)
+            echo "$k: $n"
+            [ "$n" -gt 0 ] || { echo "::error::no $k launch"; miss=1; }
+          done
+          [ -z "$miss" ]
+          grep -qE '^\[doctest\] test cases: +36 \| +36 passed \| 0 failed \|' test.out
+          grep -qE '^\[doctest\] assertions: +1337 \| +1337 passed \| 0 failed \|' test.out
+          grep -q '^\[doctest\] Status: SUCCESS!' test.out
